@@ -1,0 +1,85 @@
+#!/usr/bin/php
+<?php
+/* Copyright 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+// This invokes Composer's autoloader so that we'll be able to use Guzzle and any other 3rd party libraries we need.
+use App\Kernel;
+use GuzzleHttp\Client;
+use GuzzleHttp\Promise\Utils;
+use Symfony\Component\Dotenv\Dotenv;
+use Symfony\Component\HttpFoundation\Request;
+
+CONST APP_DIR = '/app';
+require_once APP_DIR.'/vendor/autoload.php';
+
+if (method_exists(Dotenv::class, 'bootEnv')) {
+    (new Dotenv())->bootEnv(APP_DIR.'/.env');
+}
+
+$maxRequests = (int)($_SERVER['MAX_REQUESTS'] ?? 5);
+$memoryLimit = (int)($_SERVER['MEMORY_LIMIT'] ?? 128) * 1024 * 1024;
+$requestCount = 0;
+
+$client = new Client();
+$kernel = new Kernel($_SERVER['APP_ENV'], (bool)$_SERVER['APP_DEBUG']);
+
+// This is the request processing loop. Barring unrecoverable failure, this loop runs until the environment shuts down.
+do {
+    // Ask the runtime API for a request to handle asynchronously.
+    $nextRequestUrl = 'http://' . $_SERVER['AWS_LAMBDA_RUNTIME_API'] . '/2018-06-01/runtime/invocation/next';
+    $promise = $client->getAsync($nextRequestUrl);
+
+    // Boot the kernel while we wait for the next request.
+    // Symfony's boot() is idempotent, so it's safe to call it multiple times or check if it's already booted.
+    $kernel->boot();
+
+    // Wait for the next request to arrive.
+    $startTime = microtime(true);
+    $response = $promise->wait();
+    $endTime = microtime(true);
+
+    echo "Get next request took " . ($endTime - $startTime) . " seconds.".PHP_EOL;
+
+    $invocationId = $response->getHeader('Lambda-Runtime-Aws-Request-Id')[0];
+    $requestPayload = json_decode((string)$response->getBody(), true);
+
+    $request = Request::create(
+        '/',
+        'GET',
+        $requestPayload['queryStringParameters'] ?? []
+    );
+    $request->attributes->set('_invocation_id', $invocationId);
+
+    $res = $kernel->handle($request);
+
+    $statusCode = $res->getStatusCode();
+    $headers = array_map(fn($v) => $v[0], $res->headers->all());
+    $body = $res->getContent();
+
+    $responsePayload = json_encode([
+        'isBase64Encoded' => false,
+        'statusCode' => $statusCode,
+        'headers' => $headers,
+        'body' => $body,
+    ]);
+
+    // Submit the response back to the runtime API.
+    $client->post(
+        'http://' . $_SERVER['AWS_LAMBDA_RUNTIME_API'] . '/2018-06-01/runtime/invocation/' . $invocationId . '/response',
+        ['body' => $responsePayload]
+    );
+
+    $requestCount++;
+} while ($requestCount < $maxRequests && memory_get_usage() < $memoryLimit);

@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      dockerfile: docker/Dockerfile
+      context: .
+    working_dir: /app
+    environment:
+      - _AWS_LAMBDA_RUNTIME_API=localhost:8080
+    ports:
+      - 9001:8080
+    volumes:
+      - ./docker/runtime/bootstrap:/var/runtime/bootstrap
+      - .:/app
